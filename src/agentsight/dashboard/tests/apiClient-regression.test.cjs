@@ -9,13 +9,17 @@ const {
   enforcementSupportsContainment,
   enforcementSupportsMode,
   enforcementViolationTotal,
+  fetchAgentHealth,
+  fetchAgentProcessHealth,
   fetchAgentProtectionPreview,
   fetchContainmentPlan,
+  fetchInterruptions,
   fetchInterruptionStats,
   fetchLatencyMetrics,
   fetchSecurityCase,
   fetchSecurityStatus,
   fetchStorageStatus,
+  fetchTokenSavings,
   fetchTrajectories,
   resolveInterruption,
   restartAgentHealth,
@@ -341,6 +345,68 @@ test('fetchLatencyMetrics omits agent_name when no filter is provided', async ()
   assert.equal(url.searchParams.has('agent_name'), false);
 });
 
+test('fetchTokenSavings forwards query parameters and optional AbortSignal', async () => {
+  const originalFetch = global.fetch;
+  const captured = [];
+  const controller = new AbortController();
+  const payload = {
+    stats_available: true,
+    summary: {
+      total_input_tokens: 0,
+      total_output_tokens: 0,
+      total_tokens: 0,
+      baseline_tokens: 0,
+      total_saved_tokens: 0,
+      total_compounded_saved: 0,
+      savings_rate: 0,
+      compounded_savings_rate: 0,
+      total_tool_saved: 0,
+      total_mcp_saved: 0,
+      total_compounded_tool_saved: 0,
+      total_compounded_mcp_saved: 0,
+      strategy_breakdown: [],
+    },
+    sessions: [],
+    optimization_tips: [],
+  };
+
+  try {
+    global.fetch = async (url, init) => {
+      captured.push({ url: String(url), init });
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    };
+
+    const withSignal = await fetchTokenSavings(1_000, 2_000, 'claude-code', {
+      signal: controller.signal,
+    });
+    const withoutOptions = await fetchTokenSavings(3_000, 4_000);
+
+    assert.deepEqual(withSignal, payload);
+    assert.deepEqual(withoutOptions, payload);
+
+    const firstUrl = new URL(captured[0].url);
+    assert.equal(firstUrl.pathname, '/api/token-savings');
+    assert.equal(firstUrl.searchParams.get('start_ns'), '1000');
+    assert.equal(firstUrl.searchParams.get('end_ns'), '2000');
+    assert.equal(firstUrl.searchParams.get('agent_name'), 'claude-code');
+    assert.equal(captured[0].init.credentials, 'same-origin');
+    assert.equal(captured[0].init.signal, controller.signal);
+
+    const secondUrl = new URL(captured[1].url);
+    assert.equal(secondUrl.pathname, '/api/token-savings');
+    assert.equal(secondUrl.searchParams.get('start_ns'), '3000');
+    assert.equal(secondUrl.searchParams.get('end_ns'), '4000');
+    assert.equal(secondUrl.searchParams.has('agent_name'), false);
+    assert.equal(captured[1].init.credentials, 'same-origin');
+    assert.equal(captured[1].init.signal, undefined);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
 test('semanticSearchSessions posts the query and candidates and returns ranked results', async () => {
   let capturedUrl = '';
   let capturedBody = null;
@@ -473,6 +539,95 @@ test('authenticated dashboard mutators redirect unauthenticated 401 responses to
     );
     await assert.rejects(invoke, /Authentication required/, `${name} must reject with auth error on 401`);
     assert.equal(global.window.location.hash, '#/login', `${name} must redirect to #/login on 401`);
+  }
+});
+
+test('agent-health and latency fetch helpers forward AbortSignal when provided', async (t) => {
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url: String(url), init });
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  const controller = new AbortController();
+  const { signal } = controller;
+
+  await fetchLatencyMetrics(1_000_000_000, 2_000_000_000, 'claude', signal);
+  await fetchInterruptions({
+    startNs: 100,
+    endNs: 200,
+    severity: 'high',
+    resolved: false,
+    limit: 50,
+    signal,
+  });
+  await fetchAgentProcessHealth({ includeClients: true, signal });
+  await fetchAgentHealth({ signal });
+
+  assert.equal(captured.length, 4);
+
+  const latencyUrl = new URL(captured[0].url);
+  assert.equal(latencyUrl.pathname, '/api/metrics/latency');
+  assert.equal(latencyUrl.searchParams.get('start_ns'), '1000000000');
+  assert.equal(latencyUrl.searchParams.get('end_ns'), '2000000000');
+  assert.equal(latencyUrl.searchParams.get('agent_name'), 'claude');
+  assert.equal(captured[0].init.signal, signal);
+  assert.equal(captured[0].init.credentials, 'same-origin');
+
+  const interruptionsUrl = new URL(captured[1].url);
+  assert.equal(interruptionsUrl.pathname, '/api/interruptions');
+  assert.equal(interruptionsUrl.searchParams.get('start_ns'), '100');
+  assert.equal(interruptionsUrl.searchParams.get('end_ns'), '200');
+  assert.equal(interruptionsUrl.searchParams.get('severity'), 'high');
+  assert.equal(interruptionsUrl.searchParams.get('resolved'), 'false');
+  assert.equal(interruptionsUrl.searchParams.get('limit'), '50');
+  assert.equal(captured[1].init.signal, signal);
+  assert.equal(captured[1].init.credentials, 'same-origin');
+
+  const processHealthUrl = new URL(captured[2].url);
+  assert.equal(processHealthUrl.pathname, '/api/agent-process-health');
+  assert.equal(processHealthUrl.searchParams.get('include_clients'), 'true');
+  assert.equal(captured[2].init.signal, signal);
+  assert.equal(captured[2].init.credentials, 'same-origin');
+
+  const agentHealthUrl = new URL(captured[3].url);
+  assert.equal(agentHealthUrl.pathname, '/api/agent-health');
+  assert.equal(captured[3].init.signal, signal);
+  assert.equal(captured[3].init.credentials, 'same-origin');
+});
+
+test('agent-health and latency fetch helpers preserve default init when signal is omitted', async (t) => {
+  const originalFetch = global.fetch;
+  t.after(() => {
+    global.fetch = originalFetch;
+  });
+
+  const captured = [];
+  global.fetch = async (url, init) => {
+    captured.push({ url: String(url), init });
+    return new Response(JSON.stringify({}), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  await fetchLatencyMetrics(1_000_000_000, 2_000_000_000);
+  await fetchInterruptions();
+  await fetchAgentProcessHealth();
+  await fetchAgentHealth();
+
+  assert.equal(captured.length, 4);
+  for (const call of captured) {
+    assert.equal('signal' in call.init, false, `unexpected signal property on ${call.url}`);
+    assert.equal(call.init.credentials, 'same-origin');
   }
 });
 
