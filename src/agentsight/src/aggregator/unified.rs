@@ -145,8 +145,8 @@ impl Aggregator {
 
         // One SSL read may yield several SSE messages (including a synthetic
         // chunk terminator). Feed its original, longest source buffer only once
-        // when HTTP response framing owns the connection.
-        let response_event = result
+        // when HTTP framing owns the bytes.
+        let capture_event = result
             .messages
             .iter()
             .filter_map(|message| match message {
@@ -154,20 +154,19 @@ impl Aggregator {
                 ParsedMessage::Response(r) => Some(r.source_event.as_ref()),
                 ParsedMessage::RawData(event) => Some(event.as_ref()),
                 ParsedMessage::SseEvent(event) => Some(event.capture_event()),
-                ParsedMessage::Http2Frames(frames) => {
-                    frames.first().map(|f| f.source_event.as_ref())
-                }
-                ParsedMessage::ProcEvent(_) => None,
+                // Reassembled HTTP/2 bytes must bypass HTTP/1 framing.
+                ParsedMessage::Http2Frames(_) | ParsedMessage::ProcEvent(_) => None,
             })
             .max_by_key(|event| event.buf_size());
         let captured_sse = result
             .messages
             .iter()
             .any(|message| matches!(message, ParsedMessage::SseEvent(_)));
-        let handled = response_event.and_then(|event| {
+        let handled = capture_event.and_then(|event| {
             if self.http.discard_retired_sse(event) {
                 Some(None)
-            } else if self.http.accepts_response_bytes(event)
+            } else if self.http.accepts_request_header_bytes(event)
+                || self.http.accepts_response_bytes(event)
                 || self.http.accepts_compact_sse_bytes(event)
                 || self.http.accepts_compressed_sse_bytes(event)
             {
